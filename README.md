@@ -1,15 +1,18 @@
 # PE-Former Supplementary Material
 
+This repository contains the official code and supplementary material for the paper:
+
+**Modular Learning for Multiple Wireless Policies with PE-Structures**
+
 ## Description
 
-This supplementary material accompanies the journal article *"Modular Learning for Multiple Wireless Policies with PE properties"*.
+This supplementary material accompanies the journal article on modular learning for multiple wireless policies with PE properties.
 
-
-Since the size of the dataset (e.g., samples for Rayleigh channel / SV channel) is so big and cannot be uploaded to GitHub, we suggest readers generate these samples by themselves. In our implementation, the dataset is generated using Matlab and non-learning algorithms (e.g., WMMSE and LMMSE) are also implemented using Matlab.
+Since the dataset size (for example, Rayleigh channel and SV channel samples) is too large to upload to GitHub, readers are encouraged to generate these samples locally. In this implementation, the dataset generation is done with Matlab, and non-learning algorithms such as WMMSE and LMMSE are also implemented with Matlab.
 
 ## Environments and Dependencies
 
-In our implementation, we use a personal computer with CPU and GPU with a Python 3.8+ environment with the following library dependencies:
+The implementation uses Python 3.8+ with the following main dependencies:
 
 - **PyTorch**: 2.5.0
 - **NumPy**: 2.0.2
