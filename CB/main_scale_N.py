@@ -1,0 +1,218 @@
+import torch
+import torch.optim as optim
+import scipy.io as sio
+import json
+from EdgeHetGNN import EdgeGCN
+from Transformer import PE_Former_CB,ModelGNN
+from HierFormer import HierFormer
+from Transformer_2D_CB import Transformer_2D_CB
+from datetime import datetime
+from utils import *
+from data_process import *
+import os
+import argparse
+import math
+#v2 好用
+
+parser = argparse.ArgumentParser()
+parser.add_argument('-n','--name', type=str, default=None)
+args = parser.parse_args()
+
+# parameters of environment
+N_min = 16
+N_max = 256
+N_min_seen = 32
+N_max_seen = 128
+
+
+K = 4
+M = 3
+L = 15 # nums of paths
+beta = [1] * K
+SNR = 10  # SNR in dB
+allocation = 'non-uniform'
+unit_quantity = 'noise'
+
+if unit_quantity == 'power':   # 如果单位化的是功率，即Pt = 1
+    Pt = 1
+    sigma2 = 1 / (10 ** (SNR / 10))
+elif unit_quantity == 'noise':
+    sigma2 = 1
+    Pt = (10 ** (SNR / 10))
+
+
+train_size = 3999
+test_size = 400
+batch_size = 40
+num_epoch = 50
+model_name = 'HierFormer' if args.name is None else args.name
+device = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+
+###################################### load data ########################################
+
+data_path = f'data/Train_SV_CB{train_size}_N_scale_F{N_min_seen}T{N_max_seen}_K{K}M{M}.mat'
+test_path = f'data/Test_SV_CB{test_size}_N_scale_F{N_min}T{N_max}_K{K}M{M}_Label.mat'
+
+dr_train_list = []
+dr_test_list = []
+data_set = sio.loadmat(data_path)
+H_train_set = data_set['H_mat'][:train_size]
+train_mask = data_set['mask'][:train_size]
+train_set,*_ = channel2data(H_train_set)
+train_mask = torch.tensor(train_mask,dtype=torch.float)
+
+
+data = sio.loadmat(test_path)
+H_test_set, V_test_set, R_test_set, test_mask = data['H_mat'], data['V_mat'], data['rate_mat'], data['mask']
+test_set, test_label_set = channel2data(H_test_set, V_test_set)
+test_mask = torch.tensor(test_mask,dtype=torch.float)
+
+test_label_set = test_label_set.unsqueeze(dim=2)
+test_label_set = normalize_precoder_CB(test_label_set,Pt,allocation)
+loss = CB_loss(test_set,test_label_set,sigma2,'cpu')
+print(f'wmmse rate {-1*loss}')
+
+
+#
+#
+train_set = train_set.to(device)
+train_mask = train_mask.to(device)
+test_set = test_set.to(device)
+test_mask = test_mask.to(device)
+
+# ################################## load model ############################################
+if model_name in {'EdgeGCN','Model-GNN'}:
+    input_dim = 2
+    hidden_dim =[64,64,64]
+    output_dim = 2
+    if model_name == 'EdgeGCN':
+        model = EdgeGCN([input_dim]+hidden_dim+[output_dim])
+    elif model_name == 'Model-GNN':
+        model = ModelGNN([input_dim]+hidden_dim+[output_dim])
+elif model_name == 'PE-Former':
+    input_dim = 2
+    hidden_dim = [32,32,32]
+    output_dim = 2
+    model = PE_Former_CB([input_dim]+hidden_dim+[output_dim],1)
+elif model_name == 'PE-Former w/o diag Module':
+    input_dim = 2
+    hidden_dim = [32, 32, 32]
+    output_dim = 2
+    model = PE_Former_CB([input_dim] + hidden_dim + [output_dim], 1, output='sum')
+elif model_name == 'HPE-Former':
+    input_dim = 2
+    hidden_dim = [16,16]
+    output_dim = 2
+    model = HierFormer([input_dim]+hidden_dim+[output_dim],N_max)
+
+
+model.to(device)
+
+learning_rate = 2e-3
+if model_name == 'HierFormer':
+    learning_rate = 5e-4
+optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=50, gamma=0.9) #### 100->50
+
+load_model = False
+load_learning_rate_from_saved_model = False
+model_path = 'saved parameters/' + str(model_name) + '_scaleN_' + '-'.join(
+    [str(i) for i in hidden_dim]) + '_n' + str(train_size) + f'SNR{SNR}dB Tx{N_max}Nr{K}M{M}'
+# 是否预加载模型
+if load_model:
+    checkpoint = torch.load(model_path)
+    model.load_state_dict(checkpoint['net'])
+    optimizer.load_state_dict(checkpoint['optimizer'])
+    if not load_learning_rate_from_saved_model:
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = learning_rate   # 如果不加载学习率，就将优化器中的学习率设置为上面设定的learning rate
+
+for i_epoch in range(num_epoch):
+
+    model.train()
+    batch_id_iter, num_iter = get_batch_iter(train_size, batch_size)
+    loss_list = list()
+
+    for batch_id in batch_id_iter:
+        batch_input = get_batch(train_set, batch_id)
+        batch_mask = get_batch(train_mask,batch_id)
+        batch_pred = model(batch_input.transpose(1,2),mask=batch_mask) # batch_input.shape (batch_size K,M,S, 2)
+        batch_pred = normalize_precoder_CB(batch_pred, Pt, allocation) # output (batch_size, M,K,S, 2)
+        loss = CB_loss(batch_input, batch_pred, sigma2,device)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        loss_list.append(loss.detach().cpu().numpy() * len(batch_id))
+
+    scheduler.step()
+
+    if i_epoch % 1 == 0:
+        model.eval()
+        print('*' * 40)
+        print('epoch: ' + str(i_epoch))
+        with torch.no_grad():
+            idx = (test_mask.sum(4)[:, 0, 0, 0].to(torch.int) == 16)
+            pred = model(test_set[idx].transpose(1,2),test_mask[idx])
+            pred = normalize_precoder_CB(pred, Pt, allocation)
+            neg_rate = CB_loss(test_set[idx], pred, sigma2,device)
+            dr_test = -neg_rate.detach()
+            SE_ratio = dr_test.cpu().numpy() / np.mean(R_test_set[idx.cpu().numpy()]) *100
+            print('test set on N = {}: {}%'.format(16,SE_ratio))
+
+            idx = (test_mask.sum(4)[:, 0, 0, 0].to(torch.int) == N_max)
+            pred = model(test_set[idx].transpose(1, 2), test_mask[idx])
+            pred = normalize_precoder_CB(pred, Pt, allocation)
+            neg_rate = CB_loss(test_set[idx], pred, sigma2, device)
+            dr_test = -neg_rate.detach()
+            SE_ratio = dr_test.cpu().numpy() / np.mean(R_test_set[idx.cpu().numpy()])*100
+            print('test set on N = {}: {}%'.format(N_max, SE_ratio))
+        # dr_test_list.append(dr_test.cpu().numpy())
+        # dr_train_list.append(dr_train.cpu().numpy())
+        #
+        # print('current learning rate: {}'.format(optimizer.param_groups[0]['lr']))
+        # print('*' * 40)
+
+state = {'net': model.state_dict(), 'optimizer': optimizer.state_dict()}
+torch.save(state, model_path)
+
+now = datetime.now()
+timestamp = datetime.strftime(now, "%Y_%m_%d_%Hh%Mm%Ss")
+if not os.path.exists(f'info/info_scale_N{timestamp}_{model_name}'):
+    os.mkdir(f'info/info_scale_N{timestamp}_{model_name}')
+
+info_dict = {
+    "M": M,
+    'K': K,
+    'Pt': Pt,
+    'sigma2': sigma2,
+    "ModelName": model_name,
+    'NumEpoch': num_epoch,
+    'HiddenDim': hidden_dim,
+    'LearningRate': learning_rate,
+    'TrainingSize': train_size,
+    'BatchSize': batch_size,
+
+}
+
+print('*'*40)
+print('泛化性测试')
+
+
+NNT = test_mask.sum(4)[:,0,0,0].to(torch.int)
+for nNT in range(N_min,N_max+1):
+    idx = (nNT==NNT)
+    if idx.sum()>0:
+        with torch.no_grad():
+            model.eval()
+            pred = model(test_set[idx].transpose(1,2), test_mask[idx])
+            pred = normalize_precoder_CB(pred, Pt, allocation)
+            neg_rate = -1 * CB_loss(test_set[idx], pred, sigma2, device).detach()
+            SE_ratio = neg_rate.cpu().numpy()/np.mean(R_test_set[idx.cpu().numpy()])*100
+            print(f'N {nNT:2d}\t',end='')
+            print(f'{SE_ratio:.2f}%')
+            info_dict[f"N{nNT}"] = SE_ratio
+
+with open(f'info/info_scale_N{timestamp}_{model_name}/info_dict.json','w',encoding='utf-8') as f:
+    json.dump(info_dict,f,indent=2)
+
+
